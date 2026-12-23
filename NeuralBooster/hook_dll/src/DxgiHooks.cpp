@@ -112,7 +112,7 @@ void STDMETHODCALLTYPE hkD3D11ClearDepthStencilView(
     UINT8 stencil
 ) {
     EngineContext::Instance().OnD3D11ClearDepthStencilView(ctx, dsv, clearFlags, depth);
-    oD3D11ClearDepthStencilView(ctx, dsv, clearFlags, depth, stencil);
+    oD3D11ClearDSV(ctx, dsv, clearFlags, depth, stencil);
 }
 
 // ============================================================================

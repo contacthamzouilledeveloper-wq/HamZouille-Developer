@@ -115,7 +115,9 @@ bool Dx12Backend::Initialize(IDXGISwapChain* swapChain) {
             IID_PPV_ARGS(m_cmdList.ReleaseAndGetAddressOf())))) {
         return false;
     }
-    NB_CHECK_HR(m_cmdList->Close());
+    if (!NB_CHECK_HR(m_cmdList->Close())) {
+        return false;
+    }
 
     if (!NB_CHECK_HR(m_device->CreateFence(
             0,
