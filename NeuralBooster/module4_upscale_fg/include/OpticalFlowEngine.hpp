@@ -18,10 +18,25 @@ struct FrameGenParams {
     bool         invertedZ       = false;
     bool         enableUpscale   = true;
     bool         enableFrameGen  = true;
-    float        rcasSharpness   = 0.35f; // [0.0, 1.0]
+    float        rcasSharpness   = 0.45f; // [0.0, 1.0]
+
+    // Pipeline visuel CUDA temps reel (sans dependance TensorRT)
+    bool         enableEnhance   = true;
+    float        enhanceStrength = 0.80f; // [0.0, 1.0]
+    uint32_t     toneMapper      = 1u;    // 0=Neutre, 1=ACES Filmic, 2=AgX Doux
+    float        exposureEv      = 0.0f;  // [-1.5, 1.5]
+    float        contrast        = 1.14f; // [0.5, 1.8]
+    float        vibrance        = 0.28f; // [-1.0, 1.0]
+    float        bloomStrength   = 0.20f; // [0.0, 1.0]
+    float        clarityStrength = 0.40f; // [0.0, 1.0]
+    float        ssaoStrength    = 0.65f; // [0.0, 1.0]
+    bool         splitScreen     = false;
+    float        splitPosition   = 0.50f;
+    uint32_t     debugView       = 0u;    // 0=Normal, 1=Z-Buffer, 2=Carte SSAO
 };
 
 struct FrameGenTimings {
+    float enhanceMs = 0.0f;
     float flowMs    = 0.0f;
     float upscaleMs = 0.0f;
     float interpMs  = 0.0f;
@@ -40,9 +55,10 @@ public:
     void Shutdown();
     void ResetHistory() noexcept { m_historyValid = false; }
 
-    // 1. Capture la frame N courante dans le tampon interne, applique l'upscale Catmull-Rom + RCAS
-    //    et calcule le champ de vecteurs de mouvement hierarchique (Optical Flow GPU N-1 -> N).
-    // 2. Si enableFrameGen est actif et qu'une frame N-1 existe, synthetise la frame intermediaire (t=0.5).
+    // 1. Capture la frame brute N, execute le pipeline visuel CUDA (Clarity, Bloom, SSAO Z-Buffer,
+    //    Exposition, Contraste, Vibrance, Tone Mapping ACES/AgX, Split-screen / Debug Z-Buffer).
+    // 2. Calcule l'Optical Flow hierarchique sur la frame amelioree et applique RCAS.
+    // 3. Si enableFrameGen est actif (hors split-screen / debug), synthetise la frame intermediaire (t=0.5).
     bool ProcessFrame(
         const FrameGenParams& params,
         bool& outHasIntermediate,
@@ -58,7 +74,7 @@ public:
         cudaStream_t stream
     );
 
-    // Ecrit la frame courante finale (N, apres RCAS/upscale) dans colorArray
+    // Ecrit la frame courante finale (N, apres rendu + RCAS) dans colorArray
     bool WriteCurrentToArray(
         cudaArray_t colorArray,
         uint32_t width,
@@ -91,13 +107,14 @@ private:
     float2* m_dFlowFineRaw   = nullptr;
     float2* m_dFlowFineClean = nullptr;
 
-    // Frames couleur lineaires RGBA float4 en VRAM (N-1, N, N-0.5)
+    // Frames couleur RGBA float4 en VRAM (raw N, N-1 amelioree, N amelioree, N+RCAS, N-0.5)
+    float4* m_dRawColor      = nullptr;
     float4* m_dPrevColor     = nullptr;
     float4* m_dCurrColor     = nullptr;
     float4* m_dCurrUpscaled  = nullptr;
     float4* m_dInterpolated  = nullptr;
 
-    // Historique profondeur normalisee (1/2 res) pour rejet de desocclusion
+    // Historique profondeur normalisee (1/2 res) pour SSAO et rejet de desocclusion
     float*  m_dDepthCurrHalf = nullptr;
     float*  m_dDepthPrevHalf = nullptr;
 
@@ -107,9 +124,32 @@ private:
     cudaEvent_t m_evt1 = nullptr;
     cudaEvent_t m_evt2 = nullptr;
     cudaEvent_t m_evt3 = nullptr;
+    cudaEvent_t m_evt4 = nullptr;
 };
 
 // Declarations des launchers CUDA (.cu)
+cudaError_t LaunchReadColorToBuffer(
+    cudaSurfaceObject_t srcSurface,
+    float4* d_dstColor,
+    uint32_t width,
+    uint32_t height,
+    uint32_t dxgiFmt,
+    cudaStream_t stream
+);
+
+cudaError_t LaunchBuildLumaPyramid(
+    const float4* d_srcColor,
+    float* d_lumaHalf,
+    float* d_lumaQtr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t halfW,
+    uint32_t halfH,
+    uint32_t qtrW,
+    uint32_t qtrH,
+    cudaStream_t stream
+);
+
 cudaError_t LaunchReadColorAndLumaPyramid(
     cudaSurfaceObject_t srcSurface,
     float4* d_currColor,
@@ -134,6 +174,29 @@ cudaError_t LaunchExtractHalfDepth(
     cudaStream_t stream
 );
 
+cudaError_t LaunchVisualEnhance(
+    const float4* d_rawColor,
+    const float* d_depthHalf,
+    float4* d_outColor,
+    uint32_t width,
+    uint32_t height,
+    uint32_t halfW,
+    uint32_t halfH,
+    bool depthValid,
+    float enhanceStrength,
+    uint32_t toneMapper,
+    float exposureEv,
+    float contrast,
+    float vibrance,
+    float bloomStrength,
+    float clarityStrength,
+    float ssaoStrength,
+    bool splitScreen,
+    float splitPosition,
+    uint32_t debugView,
+    cudaStream_t stream
+);
+
 cudaError_t LaunchHierarchicalOpticalFlow(
     const float* d_lumaPrevQtr,
     const float* d_lumaCurrQtr,
@@ -155,6 +218,8 @@ cudaError_t LaunchRcasSharpen(
     uint32_t width,
     uint32_t height,
     float sharpness,
+    bool splitScreen,
+    float splitPosition,
     cudaStream_t stream
 );
 

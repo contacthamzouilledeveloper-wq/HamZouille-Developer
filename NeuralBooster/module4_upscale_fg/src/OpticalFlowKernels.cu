@@ -223,6 +223,289 @@ __device__ __forceinline__ float Median9(float v[9]) {
     return v[4];
 }
 
+__device__ __forceinline__ float3 ToLinearApprox(float4 c) {
+    return make_float3(
+        powf(fmaxf(c.x, 1e-6f), 2.2f),
+        powf(fmaxf(c.y, 1e-6f), 2.2f),
+        powf(fmaxf(c.z, 1e-6f), 2.2f)
+    );
+}
+
+__device__ __forceinline__ float3 ToDisplayApprox(float3 c) {
+    constexpr float kInvGamma = 1.0f / 2.2f;
+    return make_float3(
+        (c.x > 1e-7f) ? powf(c.x, kInvGamma) : 0.0f,
+        (c.y > 1e-7f) ? powf(c.y, kInvGamma) : 0.0f,
+        (c.z > 1e-7f) ? powf(c.z, kInvGamma) : 0.0f
+    );
+}
+
+__device__ __forceinline__ float ToneMapAcesDisplay(float x) {
+    x = fmaxf(x, 0.0f);
+    const float v = x * 0.60f;
+    const float mapped = (v * (2.51f * v + 0.03f)) / (v * (2.43f * v + 0.59f) + 0.14f);
+    // Valeur de normalisation exacte pour v = 0.60 (conserve les blancs purs)
+    constexpr float w = 0.60f;
+    constexpr float whiteNorm = (w * (2.51f * w + 0.03f)) / (w * (2.43f * w + 0.59f) + 0.14f);
+    return ClampF(mapped / whiteNorm, 0.0f, 1.0f);
+}
+
+__device__ __forceinline__ float ToneMapAgxSoft(float x) {
+    x = fmaxf(x, 0.0f);
+    const float t = x / (x + 0.55f);
+    const float curved = t * t * (3.0f - 2.0f * t);
+    constexpr float tW = 1.0f / 1.55f;
+    constexpr float whiteNorm = tW * tW * (3.0f - 2.0f * tW);
+    return ClampF(curved / whiteNorm, 0.0f, 1.0f);
+}
+
+__device__ __forceinline__ float ComputeSsaoFactor(
+    const float* __restrict__ depthHalf,
+    uint32_t halfW,
+    uint32_t halfH,
+    float hx,
+    float hy,
+    float strength
+) {
+    if (depthHalf == nullptr || strength <= 0.001f) {
+        return 1.0f;
+    }
+
+    const float centerZ = SampleBilinearFloat(depthHalf, halfW, halfH, hx, hy);
+    // Ignore le ciel / fond infini ou les plans invalides
+    if (centerZ >= 0.9995f || centerZ <= 0.0001f) {
+        return 1.0f;
+    }
+
+    // 8 points de Poisson en demi-resolution pour des ombres de contact nettes et rapides
+    constexpr float kDirs[8][2] = {
+        {  0.95f,  0.12f },
+        { -0.92f, -0.18f },
+        {  0.14f,  0.96f },
+        { -0.19f, -0.93f },
+        {  0.68f,  0.68f },
+        { -0.66f,  0.69f },
+        {  0.71f, -0.64f },
+        { -0.69f, -0.67f }
+    };
+
+    const float radius = ClampF(6.5f - centerZ * 3.0f, 2.5f, 7.0f);
+    const float bias   = 0.0008f + (1.0f - centerZ) * 0.0035f;
+    const float maxRng = 0.015f + (1.0f - centerZ) * 0.085f;
+
+    float occ = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float r = (i & 1) ? radius : (radius * 0.55f);
+        const float sz = SampleBilinearFloat(depthHalf, halfW, halfH, hx + kDirs[i][0] * r, hy + kDirs[i][1] * r);
+        const float delta = centerZ - sz;
+        if (delta > bias) {
+            // Rejette les silhouettes tres eloignees pour eviter tout halo noir
+            const float rangeFade = ClampF(1.0f - (delta / maxRng), 0.0f, 1.0f);
+            const float contrib = ClampF((delta - bias) / (maxRng * 0.45f), 0.0f, 1.0f);
+            occ += contrib * rangeFade;
+        }
+    }
+    occ = ClampF((occ / 8.0f) * 2.4f * strength, 0.0f, 0.78f);
+    return 1.0f - occ;
+}
+
+__global__ void VisualEnhanceKernel(
+    const float4* __restrict__ rawColor,
+    const float* __restrict__ depthHalf,
+    float4* __restrict__ dstColor,
+    uint32_t width,
+    uint32_t height,
+    uint32_t halfW,
+    uint32_t halfH,
+    int depthValid,
+    float enhanceStrength,
+    uint32_t toneMapper,
+    float exposureEv,
+    float contrast,
+    float vibrance,
+    float bloomStrength,
+    float clarityStrength,
+    float ssaoStrength,
+    int splitScreen,
+    float splitPosition,
+    uint32_t debugView
+) {
+    const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+    if (x >= static_cast<int>(width) || y >= static_cast<int>(height)) return;
+
+    const size_t idx = static_cast<size_t>(y) * width + static_cast<size_t>(x);
+    const float4 orig = rawColor[idx];
+
+    if (splitScreen != 0) {
+        const int splitPx = static_cast<int>(ClampF(splitPosition, 0.05f, 0.95f) * static_cast<float>(width));
+        if (x < splitPx - 1) {
+            dstColor[idx] = orig;
+            return;
+        }
+        if (abs(x - splitPx) <= 1) {
+            dstColor[idx] = make_float4(0.32f, 0.78f, 1.0f, 1.0f);
+            return;
+        }
+    }
+
+    const float hx = static_cast<float>(x) * 0.5f;
+    const float hy = static_cast<float>(y) * 0.5f;
+
+    // Mode inspection 1 : visualisation Z-Buffer lisible
+    if (debugView == 1u) {
+        if (depthValid != 0 && depthHalf != nullptr) {
+            const float z = ClampF(SampleBilinearFloat(depthHalf, halfW, halfH, hx, hy), 0.0f, 1.0f);
+            const float vis = ClampF(powf(fmaxf(1.0f - z, 0.0f), 0.25f), 0.0f, 1.0f);
+            dstColor[idx] = make_float4(vis, vis, vis, 1.0f);
+        } else {
+            // Pas de Z-Buffer capture : affichage rouge sombre explicite
+            dstColor[idx] = make_float4(0.28f, 0.06f, 0.06f, 1.0f);
+        }
+        return;
+    }
+
+    // Calcul SSAO reel si profondeur active
+    const float ao = (depthValid != 0 && ssaoStrength > 0.001f)
+        ? ComputeSsaoFactor(depthHalf, halfW, halfH, hx, hy, ssaoStrength)
+        : 1.0f;
+
+    // Mode inspection 2 : carte d'occlusion ambiante SSAO
+    if (debugView == 2u) {
+        if (depthValid != 0 && depthHalf != nullptr) {
+            dstColor[idx] = make_float4(ao, ao, ao, 1.0f);
+        } else {
+            dstColor[idx] = make_float4(0.28f, 0.06f, 0.06f, 1.0f);
+        }
+        return;
+    }
+
+    const float strength = ClampF(enhanceStrength, 0.0f, 1.0f);
+    if (strength <= 0.001f) {
+        dstColor[idx] = orig;
+        return;
+    }
+
+    const int maxW = static_cast<int>(width) - 1;
+    const int maxH = static_cast<int>(height) - 1;
+
+    float3 work = make_float3(orig.x, orig.y, orig.z);
+
+    // 1. Clarte / micro-contraste local (8 taps rapides en 2 anneaux, anti-halo)
+    if (clarityStrength > 0.001f) {
+        constexpr int kClrOff[8][2] = {
+            {  2,  0 }, { -2,  0 }, {  0,  2 }, {  0, -2 },
+            {  4,  4 }, { -4,  4 }, {  4, -4 }, { -4, -4 }
+        };
+        float3 blur = make_float3(0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int sx = ClampI(x + kClrOff[i][0], 0, maxW);
+            const int sy = ClampI(y + kClrOff[i][1], 0, maxH);
+            const float4 s = rawColor[static_cast<size_t>(sy) * width + static_cast<size_t>(sx)];
+            blur.x += s.x;
+            blur.y += s.y;
+            blur.z += s.z;
+        }
+        blur.x *= 0.125f;
+        blur.y *= 0.125f;
+        blur.z *= 0.125f;
+
+        const float gain = clarityStrength * 1.15f;
+        work.x = ClampF(work.x + ClampF(work.x - blur.x, -0.22f, 0.22f) * gain, 0.0f, 1.0f);
+        work.y = ClampF(work.y + ClampF(work.y - blur.y, -0.22f, 0.22f) * gain, 0.0f, 1.0f);
+        work.z = ClampF(work.z + ClampF(work.z - blur.z, -0.22f, 0.22f) * gain, 0.0f, 1.0f);
+    }
+
+    // Conversion lineaire pour exposition, bloom, SSAO et tone mapping physiquement propres
+    float3 lin = ToLinearApprox(make_float4(work.x, work.y, work.z, 1.0f));
+
+    // 2. Application des ombres de contact SSAO (Z-Buffer)
+    lin.x *= ao;
+    lin.y *= ao;
+    lin.z *= ao;
+
+    // 3. Bloom doux sur hautes lumieres (8 taps radiaux)
+    if (bloomStrength > 0.001f) {
+        constexpr int kBlmOff[8][2] = {
+            {   7,   0 }, {  -7,   0 }, {   0,   7 }, {   0,  -7 },
+            {  13,  13 }, { -13,  13 }, {  13, -13 }, { -13, -13 }
+        };
+        float3 bSum = make_float3(0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int sx = ClampI(x + kBlmOff[i][0], 0, maxW);
+            const int sy = ClampI(y + kBlmOff[i][1], 0, maxH);
+            const float4 s = rawColor[static_cast<size_t>(sy) * width + static_cast<size_t>(sx)];
+            const float l = Luma709(s);
+            const float t = ClampF((l - 0.65f) / 0.35f, 0.0f, 1.0f);
+            const float w = t * t;
+            if (w > 0.0001f) {
+                const float3 sl = ToLinearApprox(s);
+                bSum.x += sl.x * w;
+                bSum.y += sl.y * w;
+                bSum.z += sl.z * w;
+            }
+        }
+        const float bScale = (bloomStrength * 0.55f) / 8.0f;
+        lin.x += bSum.x * bScale;
+        lin.y += bSum.y * bScale;
+        lin.z += bSum.z * bScale;
+    }
+
+    // 4. Exposition (EV)
+    const float expMult = exp2f(ClampF(exposureEv, -1.5f, 1.5f));
+    lin.x *= expMult;
+    lin.y *= expMult;
+    lin.z *= expMult;
+
+    // 5. Tone Mapping selectable (0=Neutre, 1=ACES Filmic, 2=AgX Doux)
+    if (toneMapper == 1u) {
+        lin.x = ToneMapAcesDisplay(lin.x);
+        lin.y = ToneMapAcesDisplay(lin.y);
+        lin.z = ToneMapAcesDisplay(lin.z);
+    } else if (toneMapper == 2u) {
+        lin.x = ToneMapAgxSoft(lin.x);
+        lin.y = ToneMapAgxSoft(lin.y);
+        lin.z = ToneMapAgxSoft(lin.z);
+    } else {
+        lin.x = ClampF(lin.x, 0.0f, 1.0f);
+        lin.y = ClampF(lin.y, 0.0f, 1.0f);
+        lin.z = ClampF(lin.z, 0.0f, 1.0f);
+    }
+
+    // Retour en espace d'affichage sRGB pour contraste et vibrance perceptuels
+    float3 out = ToDisplayApprox(lin);
+
+    // 6. Contraste autour du gris moyen
+    const float ctr = ClampF(contrast, 0.5f, 1.8f);
+    out.x = ClampF((out.x - 0.5f) * ctr + 0.5f, 0.0f, 1.0f);
+    out.y = ClampF((out.y - 0.5f) * ctr + 0.5f, 0.0f, 1.0f);
+    out.z = ClampF((out.z - 0.5f) * ctr + 0.5f, 0.0f, 1.0f);
+
+    // 7. Vibrance perceptuelle (renforce surtout les tons ternes sans saturer les peaux)
+    const float vib = ClampF(vibrance, -1.0f, 1.0f);
+    if (fabsf(vib) > 0.001f) {
+        const float maxC = fmaxf(out.x, fmaxf(out.y, out.z));
+        const float minC = fminf(out.x, fminf(out.y, out.z));
+        const float sat  = maxC - minC;
+        const float lum  = 0.2126f * out.x + 0.7152f * out.y + 0.0722f * out.z;
+        const float amt  = vib * (1.0f - sat * 0.75f);
+        out.x = ClampF(lum + (out.x - lum) * (1.0f + amt), 0.0f, 1.0f);
+        out.y = ClampF(lum + (out.y - lum) * (1.0f + amt), 0.0f, 1.0f);
+        out.z = ClampF(lum + (out.z - lum) * (1.0f + amt), 0.0f, 1.0f);
+    }
+
+    // 8. Melange global (Intensite 0% - 100%)
+    dstColor[idx] = make_float4(
+        orig.x + (out.x - orig.x) * strength,
+        orig.y + (out.y - orig.y) * strength,
+        orig.z + (out.z - orig.z) * strength,
+        1.0f
+    );
+}
+
 __global__ void ReadColorKernel(
     cudaSurfaceObject_t srcSurf,
     float4* __restrict__ dstColor,
@@ -452,13 +735,22 @@ __global__ void RcasSharpenKernel(
     float4* __restrict__ dstColor,
     uint32_t width,
     uint32_t height,
-    float sharpness
+    float sharpness,
+    int splitScreen,
+    float splitPosition
 ) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     if (x >= static_cast<int>(width) || y >= static_cast<int>(height)) return;
 
     const float4 c = srcColor[static_cast<size_t>(y) * width + x];
+    if (splitScreen != 0) {
+        const int splitPx = static_cast<int>(ClampF(splitPosition, 0.05f, 0.95f) * static_cast<float>(width));
+        if (x <= splitPx + 1) {
+            dstColor[static_cast<size_t>(y) * width + x] = c;
+            return;
+        }
+    }
     if (sharpness <= 0.001f) {
         dstColor[static_cast<size_t>(y) * width + x] = c;
         return;
@@ -567,6 +859,46 @@ __global__ void WriteColorSurfaceKernel(
 
 } // namespace
 
+cudaError_t LaunchReadColorToBuffer(
+    cudaSurfaceObject_t srcSurface,
+    float4* d_dstColor,
+    uint32_t width,
+    uint32_t height,
+    uint32_t dxgiFmt,
+    cudaStream_t stream
+) {
+    const dim3 block(16, 16);
+    ReadColorKernel<<<dim3((width + 15) / 16, (height + 15) / 16), block, 0, stream>>>(
+        srcSurface, d_dstColor, width, height, dxgiFmt
+    );
+    return cudaGetLastError();
+}
+
+cudaError_t LaunchBuildLumaPyramid(
+    const float4* d_srcColor,
+    float* d_lumaHalf,
+    float* d_lumaQtr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t halfW,
+    uint32_t halfH,
+    uint32_t qtrW,
+    uint32_t qtrH,
+    cudaStream_t stream
+) {
+    const dim3 block(16, 16);
+    DownsampleLumaKernel<<<dim3((halfW + 15) / 16, (halfH + 15) / 16), block, 0, stream>>>(
+        d_srcColor, d_lumaHalf, width, height, halfW, halfH
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    DownsampleLumaQtrKernel<<<dim3((qtrW + 15) / 16, (qtrH + 15) / 16), block, 0, stream>>>(
+        d_lumaHalf, d_lumaQtr, halfW, halfH, qtrW, qtrH
+    );
+    return cudaGetLastError();
+}
+
 cudaError_t LaunchReadColorAndLumaPyramid(
     cudaSurfaceObject_t srcSurface,
     float4* d_currColor,
@@ -605,6 +937,41 @@ cudaError_t LaunchExtractHalfDepth(
     const dim3 block(16, 16);
     ExtractHalfDepthKernel<<<dim3((halfW + 15) / 16, (halfH + 15) / 16), block, 0, stream>>>(
         depthTex, d_depthHalf, halfW, halfH, invertedZ ? 1 : 0
+    );
+    return cudaGetLastError();
+}
+
+cudaError_t LaunchVisualEnhance(
+    const float4* d_rawColor,
+    const float* d_depthHalf,
+    float4* d_outColor,
+    uint32_t width,
+    uint32_t height,
+    uint32_t halfW,
+    uint32_t halfH,
+    bool depthValid,
+    float enhanceStrength,
+    uint32_t toneMapper,
+    float exposureEv,
+    float contrast,
+    float vibrance,
+    float bloomStrength,
+    float clarityStrength,
+    float ssaoStrength,
+    bool splitScreen,
+    float splitPosition,
+    uint32_t debugView,
+    cudaStream_t stream
+) {
+    const dim3 block(16, 16);
+    VisualEnhanceKernel<<<dim3((width + 15) / 16, (height + 15) / 16), block, 0, stream>>>(
+        d_rawColor, d_depthHalf, d_outColor,
+        width, height, halfW, halfH,
+        depthValid ? 1 : 0,
+        enhanceStrength, toneMapper,
+        exposureEv, contrast, vibrance,
+        bloomStrength, clarityStrength, ssaoStrength,
+        splitScreen ? 1 : 0, splitPosition, debugView
     );
     return cudaGetLastError();
 }
@@ -648,11 +1015,13 @@ cudaError_t LaunchRcasSharpen(
     uint32_t width,
     uint32_t height,
     float sharpness,
+    bool splitScreen,
+    float splitPosition,
     cudaStream_t stream
 ) {
     const dim3 block(16, 16);
     RcasSharpenKernel<<<dim3((width + 15) / 16, (height + 15) / 16), block, 0, stream>>>(
-        d_srcColor, d_dstColor, width, height, sharpness
+        d_srcColor, d_dstColor, width, height, sharpness, splitScreen ? 1 : 0, splitPosition
     );
     return cudaGetLastError();
 }

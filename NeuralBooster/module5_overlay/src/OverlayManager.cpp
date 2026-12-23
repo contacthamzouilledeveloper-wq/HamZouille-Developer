@@ -120,6 +120,9 @@ void OverlayManager::ApplyTheme() {
     c[ImGuiCol_Header]           = ImVec4(0.16f, 0.27f, 0.42f, 0.85f);
     c[ImGuiCol_HeaderHovered]    = ImVec4(0.22f, 0.37f, 0.56f, 0.95f);
     c[ImGuiCol_Separator]        = ImVec4(0.24f, 0.30f, 0.38f, 0.70f);
+    c[ImGuiCol_Tab]              = ImVec4(0.12f, 0.16f, 0.22f, 1.00f);
+    c[ImGuiCol_TabHovered]       = ImVec4(0.20f, 0.35f, 0.54f, 1.00f);
+    c[ImGuiCol_TabSelected]      = ImVec4(0.17f, 0.40f, 0.64f, 1.00f);
 }
 
 void OverlayManager::CreateD3D11RenderTarget(IDXGISwapChain* swapChain) {
@@ -152,6 +155,7 @@ bool OverlayManager::InitializeForD3D11(IDXGISwapChain* swapChain) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.MouseDrawCursor = m_visible.load(std::memory_order_relaxed);
     ApplyTheme();
 
     ImGui_ImplWin32_Init(sd.OutputWindow);
@@ -267,6 +271,7 @@ bool OverlayManager::InitializeForD3D12(IDXGISwapChain* swapChain, ID3D12Command
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.MouseDrawCursor = m_visible.load(std::memory_order_relaxed);
     ApplyTheme();
 
     ImGui_ImplWin32_Init(sd.OutputWindow);
@@ -300,11 +305,11 @@ bool OverlayManager::InitializeForD3D12(IDXGISwapChain* swapChain, ID3D12Command
 }
 
 void OverlayManager::BuildUi(SharedConfig* cfg) {
-    ImGui::SetNextWindowSize(ImVec2(390.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(430.0f, 0.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver);
 
     bool open = m_visible.load(std::memory_order_relaxed);
-    if (!ImGui::Begin("NeuralBooster Control Center  [INSERT / F8]", &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ImGui::Begin("NeuralBooster - Réglages réels  [INSERT / F8]", &open, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::End();
         if (!open) ToggleVisible();
         return;
@@ -313,92 +318,192 @@ void OverlayManager::BuildUi(SharedConfig* cfg) {
         ToggleVisible();
     }
 
-    if (cfg != nullptr) {
-        bool enabled = (cfg->engineEnabled != 0);
-        if (ImGui::Checkbox("Activer le moteur neuronal", &enabled)) {
-            cfg->engineEnabled = enabled ? 1u : 0u;
-        }
-        ImGui::Separator();
+    if (cfg == nullptr) {
+        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "Mémoire partagée IPC indisponible.");
+        ImGui::End();
+        return;
+    }
 
-        // 1. Niveau de photorealisme (0% - 100%)
-        float pct = cfg->photorealismStrength * 100.0f;
-        if (ImGui::SliderFloat("Photoréalisme", &pct, 0.0f, 100.0f, "%.0f %%")) {
-            cfg->photorealismStrength = pct / 100.0f;
-        }
+    // Bandeau d'etat honnete et compact
+    bool enabled = (cfg->engineEnabled != 0);
+    if (ImGui::Checkbox("Activer le traitement GPU en direct", &enabled)) {
+        cfg->engineEnabled = enabled ? 1u : 0u;
+    }
+    ImGui::SameLine();
+    if (cfg->depthCaptured != 0) {
+        ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.55f, 1.0f), "[Z-Buffer OK]");
+    } else {
+        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.28f, 1.0f), "[Z-Buffer inactif]");
+    }
 
-        // 2. Mode de performance (Qualité / Équilibré / Ultra-FPS)
-        const char* modes[] = { "Qualité (75 %)", "Équilibré (67 %)", "Ultra-FPS (50 %)" };
-        int modeIdx = static_cast<int>(cfg->performanceMode);
-        if (ImGui::Combo("Mode Performance", &modeIdx, modes, IM_ARRAYSIZE(modes))) {
-            const EngineProfile preset = ProfileManager::MakePreset(static_cast<PerformanceMode>(modeIdx));
-            cfg->performanceMode      = static_cast<uint32_t>(preset.performanceMode);
-            cfg->photorealismStrength = preset.photorealismStrength;
-            cfg->rcasSharpness        = preset.rcasSharpness;
-        }
+    ImGui::TextDisabled("API: %s | %ux%u | %.1f FPS brut -> %.1f effectif",
+        GraphicsApiToString(static_cast<GraphicsApi>(cfg->activeApi)).data(),
+        cfg->width, cfg->height, cfg->fpsRaw, cfg->fpsEffective);
+    ImGui::Separator();
 
-        // 3. Upscaling RCAS & Frame Generation (Optical Flow x2)
-        ImGui::Separator();
-        bool fg = (cfg->frameGenEnabled != 0);
-        if (ImGui::Checkbox("Frame Generation x2 (Optical Flow)", &fg)) {
-            cfg->frameGenEnabled = fg ? 1u : 0u;
-        }
-        float rcasPct = cfg->rcasSharpness * 100.0f;
-        if (ImGui::SliderFloat("Netteté RCAS", &rcasPct, 0.0f, 100.0f, "%.0f %%")) {
-            cfg->rcasSharpness = rcasPct / 100.0f;
-        }
-
-        // 4. Toggle avant/après en écran scindé en temps réel
-        ImGui::Separator();
-        bool split = (cfg->splitScreenEnabled != 0);
-        if (ImGui::Checkbox("Écran scindé Avant / Après", &split)) {
-            cfg->splitScreenEnabled = split ? 1u : 0u;
-        }
-        if (split) {
-            float splitPct = cfg->splitScreenPosition * 100.0f;
-            if (ImGui::SliderFloat("Position séparation", &splitPct, 5.0f, 95.0f, "%.0f %%")) {
-                cfg->splitScreenPosition = splitPct / 100.0f;
+    if (ImGui::BeginTabBar("NeuralBoosterTabs")) {
+        // ==================== ONGLET 1 : RENDU ====================
+        if (ImGui::BeginTabItem("Rendu")) {
+            bool enhanceOn = (cfg->shaderEnhanceEnabled != 0);
+            if (ImGui::Checkbox("Pipeline visuel CUDA (réel, sans modèle externe)", &enhanceOn)) {
+                cfg->shaderEnhanceEnabled = enhanceOn ? 1u : 0u;
             }
+
+            float pct = cfg->photorealismStrength * 100.0f;
+            if (ImGui::SliderFloat("Intensité globale", &pct, 0.0f, 100.0f, "%.0f %%")) {
+                cfg->photorealismStrength = pct / 100.0f;
+            }
+
+            const char* modes[] = { "Qualité (SSAO + Bloom forts)", "Équilibré", "Ultra-FPS (léger)" };
+            int modeIdx = static_cast<int>(cfg->performanceMode < 3u ? cfg->performanceMode : 1u);
+            if (ImGui::Combo("Profil rapide", &modeIdx, modes, IM_ARRAYSIZE(modes))) {
+                const EngineProfile preset = ProfileManager::MakePreset(static_cast<PerformanceMode>(modeIdx));
+                ProfileManager::ApplyToConfig(preset, *cfg);
+            }
+
+            ImGui::Separator();
+            const char* toneMappers[] = { "Neutre (linéaire)", "ACES Filmic", "AgX Doux" };
+            int tmIdx = static_cast<int>(cfg->toneMapper < 3u ? cfg->toneMapper : 1u);
+            if (ImGui::Combo("Courbe tonale", &tmIdx, toneMappers, IM_ARRAYSIZE(toneMappers))) {
+                cfg->toneMapper = static_cast<uint32_t>(tmIdx);
+            }
+
+            ImGui::SliderFloat("Exposition (EV)", &cfg->exposureEv, -1.5f, 1.5f, "%+.2f EV");
+            ImGui::SliderFloat("Contraste", &cfg->contrast, 0.50f, 1.80f, "%.2f");
+            ImGui::SliderFloat("Vibrance", &cfg->vibrance, -1.00f, 1.00f, "%+.2f");
+
+            ImGui::Separator();
+            float clarityPct = cfg->clarityStrength * 100.0f;
+            if (ImGui::SliderFloat("Clarté (micro-contraste)", &clarityPct, 0.0f, 100.0f, "%.0f %%")) {
+                cfg->clarityStrength = clarityPct / 100.0f;
+            }
+            float bloomPct = cfg->bloomStrength * 100.0f;
+            if (ImGui::SliderFloat("Bloom lumineux", &bloomPct, 0.0f, 100.0f, "%.0f %%")) {
+                cfg->bloomStrength = bloomPct / 100.0f;
+            }
+            float ssaoPct = cfg->ssaoStrength * 100.0f;
+            if (ImGui::SliderFloat("Ombres SSAO (Z-Buffer)", &ssaoPct, 0.0f, 100.0f, "%.0f %%")) {
+                cfg->ssaoStrength = ssaoPct / 100.0f;
+            }
+            if (cfg->depthCaptured == 0) {
+                ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.28f, 1.0f),
+                    "  Note: aucun Z-Buffer détecté sur cette scène (SSAO en attente).");
+            }
+
+            ImGui::Separator();
+            bool split = (cfg->splitScreenEnabled != 0);
+            if (ImGui::Checkbox("Écran scindé Avant / Après", &split)) {
+                cfg->splitScreenEnabled = split ? 1u : 0u;
+            }
+            if (split) {
+                float splitPct = cfg->splitScreenPosition * 100.0f;
+                if (ImGui::SliderFloat("Position séparation", &splitPct, 5.0f, 95.0f, "%.0f %%")) {
+                    cfg->splitScreenPosition = splitPct / 100.0f;
+                }
+                ImGui::TextDisabled("  Gauche : jeu brut  |  Droite : rendu traité");
+            }
+            ImGui::EndTabItem();
         }
 
-        // 5. Profils persistants
-        ImGui::Separator();
-        if (ImGui::Button("Sauvegarder profil")) {
-            const EngineProfile prof = ProfileManager::ReadFromConfig(*cfg);
-            if (!m_profilePath.empty() && ProfileManager::SaveToFile(prof, m_profilePath)) {
-                m_statusBanner = "Profil sauvegardé.";
-                m_statusTimer  = 2.5;
+        // ==================== ONGLET 2 : FLUIDITE & NETTETE ====================
+        if (ImGui::BeginTabItem("Fluidité & Netteté")) {
+            bool fg = (cfg->frameGenEnabled != 0);
+            if (ImGui::Checkbox("Frame Generation x2 (Optical Flow CUDA)", &fg)) {
+                cfg->frameGenEnabled = fg ? 1u : 0u;
+            }
+            if (cfg->splitScreenEnabled != 0 || cfg->debugView != 0u) {
+                ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.28f, 1.0f),
+                    "  Suspendue pendant l'écran scindé ou une vue d'inspection.");
             } else {
-                m_statusBanner = "Échec sauvegarde profil.";
-                m_statusTimer  = 2.5;
+                ImGui::TextDisabled("  Double les images présentées via flux optique GPU.");
             }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Recharger profil")) {
-            EngineProfile prof = ProfileManager::ReadFromConfig(*cfg);
-            if (!m_profilePath.empty() && ProfileManager::LoadFromFile(m_profilePath, prof)) {
-                ProfileManager::ApplyToConfig(prof, *cfg);
-                m_statusBanner = "Profil rechargé.";
-                m_statusTimer  = 2.5;
+
+            ImGui::Separator();
+            float rcasPct = cfg->rcasSharpness * 100.0f;
+            if (ImGui::SliderFloat("Netteté adaptative RCAS", &rcasPct, 0.0f, 100.0f, "%.0f %%")) {
+                cfg->rcasSharpness = rcasPct / 100.0f;
             }
+            ImGui::TextDisabled("  Renforce les détails fins sans halo sur les contours.");
+
+            ImGui::Separator();
+            ImGui::Text("Module 3 IA (TensorRT) :");
+#ifdef NEURAL_WITH_TENSORRT
+            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.55f, 1.0f),
+                "  SDK compilé. Placez models/neural_rt_fp16.engine à côté de la DLL.");
+#else
+            ImGui::TextDisabled(
+                "  Non compilé dans ce build cloud (SDK TensorRT absent).\n"
+                "  Le rendu visuel CUDA de l'onglet 'Rendu' est 100%% actif.");
+#endif
+            ImGui::EndTabItem();
         }
 
-        if (m_statusTimer > 0.0) {
-            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.55f, 1.0f), "%s", m_statusBanner.c_str());
-            m_statusTimer -= ImGui::GetIO().DeltaTime;
+        // ==================== ONGLET 3 : DIAGNOSTIC & PROFILS ====================
+        if (ImGui::BeginTabItem("Diagnostic & Profils")) {
+            const char* debugViews[] = { "Normal (rendu final)", "Z-Buffer (profondeur)", "Carte SSAO (ombres)" };
+            int dbgIdx = static_cast<int>(cfg->debugView < 3u ? cfg->debugView : 0u);
+            if (ImGui::Combo("Vue d'inspection", &dbgIdx, debugViews, IM_ARRAYSIZE(debugViews))) {
+                cfg->debugView = static_cast<uint32_t>(dbgIdx);
+            }
+            ImGui::TextDisabled("  Permet de vérifier que le Z-Buffer et le SSAO sont réels.");
+
+            ImGui::Separator();
+            ImGui::Text("Télémétrie GPU en direct :");
+            ImGui::Text("  API : %s | Résolution : %ux%u",
+                GraphicsApiToString(static_cast<GraphicsApi>(cfg->activeApi)).data(),
+                cfg->width, cfg->height);
+            ImGui::Text("  Z-Buffer : %s | Interop CUDA : %s",
+                cfg->depthCaptured ? (cfg->depthInvertedZ ? "RevZ OK" : "StdZ OK") : "Inactif",
+                cfg->cudaInteropActive ? "Actif" : "Inactif");
+            ImGui::Text("  FPS brut : %.1f  |  FPS effectif : %.1f", cfg->fpsRaw, cfg->fpsEffective);
+            ImGui::Text("  Capture M1 : %.2f ms  |  Rendu CUDA : %.2f ms",
+                cfg->captureLatencyMs, cfg->moduleEnhanceLatencyMs);
+            ImGui::Text("  M4 Total : %.2f ms  |  M3 TRT : %.2f ms",
+                cfg->module4LatencyMs, cfg->module3LatencyMs);
+            if (cfg->ntcTextureCount > 0) {
+                ImGui::Text("  NTC : %u textures (économie VRAM %.1f %%)",
+                    cfg->ntcTextureCount, cfg->ntcVramSavingsPct);
+            }
+
+            ImGui::Separator();
+            if (ImGui::Button("Sauvegarder")) {
+                const EngineProfile prof = ProfileManager::ReadFromConfig(*cfg);
+                if (!m_profilePath.empty() && ProfileManager::SaveToFile(prof, m_profilePath)) {
+                    m_statusBanner = "Profil sauvegardé.";
+                    m_statusTimer  = 2.5;
+                } else {
+                    m_statusBanner = "Échec sauvegarde profil.";
+                    m_statusTimer  = 2.5;
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Recharger")) {
+                EngineProfile prof = ProfileManager::ReadFromConfig(*cfg);
+                if (!m_profilePath.empty() && ProfileManager::LoadFromFile(m_profilePath, prof)) {
+                    ProfileManager::ApplyToConfig(prof, *cfg);
+                    m_statusBanner = "Profil rechargé.";
+                    m_statusTimer  = 2.5;
+                } else {
+                    m_statusBanner = "Aucun fichier de profil trouvé.";
+                    m_statusTimer  = 2.5;
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Réinitialiser")) {
+                const EngineProfile preset = ProfileManager::MakePreset(PerformanceMode::Balanced);
+                ProfileManager::ApplyToConfig(preset, *cfg);
+                m_statusBanner = "Réglages réinitialisés (Équilibré).";
+                m_statusTimer  = 2.5;
+            }
+
+            if (m_statusTimer > 0.0) {
+                ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.55f, 1.0f), "%s", m_statusBanner.c_str());
+                m_statusTimer -= ImGui::GetIO().DeltaTime;
+            }
+            ImGui::EndTabItem();
         }
 
-        // 6. Télémétrie temps réel
-        ImGui::Separator();
-        ImGui::Text("API : %s | %ux%u | Z-Buffer : %s",
-            GraphicsApiToString(static_cast<GraphicsApi>(cfg->activeApi)).data(),
-            cfg->width, cfg->height,
-            cfg->depthCaptured ? (cfg->depthInvertedZ ? "RevZ OK" : "StdZ OK") : "Inactif");
-        ImGui::Text("FPS brut : %.1f  |  FPS effectif : %.1f", cfg->fpsRaw, cfg->fpsEffective);
-        ImGui::Text("Latence M1: %.2f ms | M3 TRT: %.2f ms | M4 OF: %.2f ms",
-            cfg->captureLatencyMs, cfg->module3LatencyMs, cfg->module4LatencyMs);
-        if (cfg->ntcTextureCount > 0) {
-            ImGui::Text("NTC : %u textures (économie VRAM %.1f %%)", cfg->ntcTextureCount, cfg->ntcVramSavingsPct);
-        }
+        ImGui::EndTabBar();
     }
 
     ImGui::End();

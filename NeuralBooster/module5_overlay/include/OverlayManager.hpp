@@ -65,7 +65,7 @@ private:
     GraphicsApi           m_api         = GraphicsApi::Unknown;
     HWND                  m_hwnd        = nullptr;
     WNDPROC               m_origWndProc = nullptr;
-    std::atomic<bool>     m_visible{false};
+    std::atomic<bool>     m_visible{true};
     bool                  m_initialized = false;
     std::filesystem::path m_profilePath;
     std::string           m_statusBanner;

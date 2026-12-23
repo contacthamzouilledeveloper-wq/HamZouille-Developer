@@ -160,7 +160,10 @@ void EngineContext::PublishTelemetry(const FrameMetadata& meta) {
         m_fpsRaw = (m_fpsRaw <= 0.1f) ? instFps : (m_fpsRaw * 0.90f + instFps * 0.10f);
     }
 
-    const bool fgActive = m_ipc.IsOpen() && (m_ipc.Get()->frameGenEnabled != 0);
+    const bool fgActive = m_ipc.IsOpen() &&
+                          (m_ipc.Get()->frameGenEnabled != 0) &&
+                          (m_ipc.Get()->splitScreenEnabled == 0) &&
+                          (m_ipc.Get()->debugView == 0u);
 #ifdef NEURAL_WITH_MODULE4_FG
     m_fpsEffective = (fgActive && m_opticalFlow && m_opticalFlow->HasHistory()) ? (m_fpsRaw * 2.0f) : m_fpsRaw;
 #else
@@ -188,10 +191,11 @@ void EngineContext::PublishTelemetry(const FrameMetadata& meta) {
     cfg->frameCount          = meta.frameIndex;
     cfg->captureLatencyMs    = meta.captureTimeMs;
     cfg->avgCaptureLatencyMs = m_avgLatencyMs;
-    cfg->fpsRaw              = m_fpsRaw;
-    cfg->fpsEffective        = m_fpsEffective;
-    cfg->module3LatencyMs    = m_lastM3Ms;
-    cfg->module4LatencyMs    = m_lastM4Ms;
+    cfg->fpsRaw                 = m_fpsRaw;
+    cfg->fpsEffective           = m_fpsEffective;
+    cfg->module3LatencyMs       = m_lastM3Ms;
+    cfg->module4LatencyMs       = m_lastM4Ms;
+    cfg->moduleEnhanceLatencyMs = m_lastEnhanceMs;
 }
 
 void EngineContext::OnPresent(IDXGISwapChain* swapChain) {
@@ -245,32 +249,54 @@ void EngineContext::OnPresent(IDXGISwapChain* swapChain) {
 #endif
 
 #ifdef NEURAL_WITH_MODULE4_FG
-            const bool wantFg   = m_ipc.IsOpen() ? (m_ipc.Get()->frameGenEnabled != 0) : true;
-            const float rcasVal = m_ipc.IsOpen() ? m_ipc.Get()->rcasSharpness : 0.35f;
-            if (m_opticalFlow && (wantFg || rcasVal > 0.01f)) {
+            const SharedConfig* cfg   = m_ipc.IsOpen() ? m_ipc.Get() : nullptr;
+            const bool wantFg         = cfg ? (cfg->frameGenEnabled != 0) : true;
+            const float rcasVal       = cfg ? cfg->rcasSharpness : 0.45f;
+            const bool wantEnhance    = cfg ? (cfg->shaderEnhanceEnabled != 0 && cfg->photorealismStrength > 0.001f) : true;
+            const bool splitOn        = cfg ? (cfg->splitScreenEnabled != 0) : false;
+            const uint32_t debugView  = cfg ? cfg->debugView : 0u;
+            const bool needPass       = wantFg || (rcasVal > 0.01f) || wantEnhance || splitOn || (debugView != 0u);
+
+            if (m_opticalFlow && needPass) {
                 neural::fg::FrameGenParams fg{};
-                fg.colorArray     = frame.colorArray;
-                fg.depthArray     = frame.depthArray;
-                fg.stream         = frame.stream;
-                fg.width          = frame.width;
-                fg.height         = frame.height;
-                fg.colorFormat    = frame.colorFormat;
-                fg.depthValid     = frame.depthValid;
-                fg.invertedZ      = frame.depthInvertedZ;
-                fg.enableUpscale  = (rcasVal > 0.01f);
-                fg.enableFrameGen = wantFg;
-                fg.rcasSharpness  = rcasVal;
+                fg.colorArray      = frame.colorArray;
+                fg.depthArray      = frame.depthArray;
+                fg.stream          = frame.stream;
+                fg.width           = frame.width;
+                fg.height          = frame.height;
+                fg.colorFormat     = frame.colorFormat;
+                fg.depthValid      = frame.depthValid;
+                fg.invertedZ       = frame.depthInvertedZ;
+                fg.enableUpscale   = (rcasVal > 0.01f);
+                fg.enableFrameGen  = wantFg;
+                fg.rcasSharpness   = rcasVal;
+                fg.enableEnhance   = wantEnhance;
+                fg.enhanceStrength = cfg ? cfg->photorealismStrength : 0.80f;
+                fg.toneMapper      = cfg ? cfg->toneMapper : 1u;
+                fg.exposureEv      = cfg ? cfg->exposureEv : 0.0f;
+                fg.contrast        = cfg ? cfg->contrast : 1.14f;
+                fg.vibrance        = cfg ? cfg->vibrance : 0.28f;
+                fg.bloomStrength   = cfg ? cfg->bloomStrength : 0.20f;
+                fg.clarityStrength = cfg ? cfg->clarityStrength : 0.40f;
+                fg.ssaoStrength    = cfg ? cfg->ssaoStrength : 0.65f;
+                fg.splitScreen     = splitOn;
+                fg.splitPosition   = cfg ? cfg->splitScreenPosition : 0.50f;
+                fg.debugView       = debugView;
 
                 neural::fg::FrameGenTimings t4{};
                 if (m_opticalFlow->ProcessFrame(fg, outHasIntermediate, t4)) {
-                    m_lastM4Ms = t4.totalMs;
+                    m_lastEnhanceMs = t4.enhanceMs;
+                    m_lastM4Ms      = t4.totalMs;
                     if (outHasIntermediate) {
                         m_opticalFlow->WriteIntermediateToArray(frame.colorArray, frame.width, frame.height, frame.colorFormat, frame.stream);
                         modified = true;
-                    } else if (fg.enableUpscale) {
+                    } else if (fg.enableUpscale || fg.enableEnhance || fg.splitScreen || fg.debugView != 0u) {
                         modified = m_opticalFlow->WriteCurrentToArray(frame.colorArray, frame.width, frame.height, frame.colorFormat, frame.stream) || modified;
                     }
                 }
+            } else {
+                m_lastEnhanceMs = 0.0f;
+                m_lastM4Ms      = 0.0f;
             }
 #endif
             return modified;

@@ -10,7 +10,7 @@ namespace neural {
 
 inline constexpr wchar_t  kSharedMemoryName[] = L"Local\\NeuralBooster_SharedConfig_v1";
 inline constexpr uint32_t kSharedConfigMagic  = 0x4E425354u; // "NBST"
-inline constexpr uint32_t kSharedConfigVer    = 1u;
+inline constexpr uint32_t kSharedConfigVer    = 2u;
 
 struct alignas(64) SharedConfig {
     uint32_t magic;
@@ -34,18 +34,30 @@ struct alignas(64) SharedConfig {
     // Commandes pilotees par le lanceur / overlay Dear ImGui
     uint32_t engineEnabled;         // 0 ou 1
     uint32_t unloadRequested;       // 0 ou 1
-    float    photorealismStrength;  // [0.0f, 1.0f]
+    float    photorealismStrength;  // [0.0f, 1.0f] intensite globale du rendu ameliore
     uint32_t performanceMode;       // PerformanceMode
     uint32_t splitScreenEnabled;    // 0 ou 1
     float    splitScreenPosition;   // [0.0f, 1.0f]
     uint32_t frameGenEnabled;       // 0 ou 1 (Optical Flow Frame Generation x2)
     float    rcasSharpness;         // [0.0f, 1.0f] netteté RCAS upscaling
 
+    // Pipeline de rendu CUDA temps reel (actif sans modele TensorRT externe)
+    uint32_t shaderEnhanceEnabled;  // 0 ou 1
+    uint32_t toneMapper;            // 0=Neutre, 1=ACES Filmic, 2=AgX Doux
+    float    exposureEv;            // [-1.5f, 1.5f]
+    float    contrast;              // [0.5f, 1.8f]
+    float    vibrance;              // [-1.0f, 1.0f]
+    float    bloomStrength;         // [0.0f, 1.0f]
+    float    clarityStrength;       // [0.0f, 1.0f]
+    float    ssaoStrength;          // [0.0f, 1.0f]
+    uint32_t debugView;             // 0=Normal, 1=Z-Buffer Profondeur, 2=Carte SSAO
+
     // Telemetrie temps reel Modules 2, 3 et 4
     float    fpsRaw;
     float    fpsEffective;
     float    module3LatencyMs;
     float    module4LatencyMs;
+    float    moduleEnhanceLatencyMs;
     uint32_t ntcTextureCount;
     float    ntcVramSavingsPct;
 };
@@ -93,11 +105,20 @@ public:
             init.magic                = kSharedConfigMagic;
             init.version              = kSharedConfigVer;
             init.engineEnabled        = 1;
-            init.photorealismStrength = 0.75f;
+            init.photorealismStrength = 0.80f;
             init.performanceMode      = static_cast<uint32_t>(PerformanceMode::Balanced);
-            init.splitScreenPosition  = 0.5f;
+            init.splitScreenPosition  = 0.50f;
             init.frameGenEnabled      = 1;
-            init.rcasSharpness        = 0.35f;
+            init.rcasSharpness        = 0.45f;
+            init.shaderEnhanceEnabled = 1;
+            init.toneMapper           = 1;
+            init.exposureEv           = 0.0f;
+            init.contrast             = 1.14f;
+            init.vibrance             = 0.28f;
+            init.bloomStrength        = 0.20f;
+            init.clarityStrength      = 0.40f;
+            init.ssaoStrength         = 0.65f;
+            init.debugView            = 0;
             *m_view = init;
         }
         return true;

@@ -48,13 +48,14 @@ bool OpticalFlowEngine::Initialize() {
     if (!NB_CHECK_CUDA(cudaEventCreate(&m_evt0)) ||
         !NB_CHECK_CUDA(cudaEventCreate(&m_evt1)) ||
         !NB_CHECK_CUDA(cudaEventCreate(&m_evt2)) ||
-        !NB_CHECK_CUDA(cudaEventCreate(&m_evt3))) {
+        !NB_CHECK_CUDA(cudaEventCreate(&m_evt3)) ||
+        !NB_CHECK_CUDA(cudaEventCreate(&m_evt4))) {
         Shutdown();
         return false;
     }
     m_initialized  = true;
     m_historyValid = false;
-    NB_LOG_INFO("Module 4 OpticalFlowEngine initialise (Pyramide Block-Match + Lucas-Kanade + RCAS + FrameGen).");
+    NB_LOG_INFO("Module 4 OpticalFlowEngine initialise (Pipeline visuel CUDA + Optical Flow + RCAS + FrameGen).");
     return true;
 }
 
@@ -64,6 +65,7 @@ void OpticalFlowEngine::Shutdown() {
     if (m_evt1) { cudaEventDestroy(m_evt1); m_evt1 = nullptr; }
     if (m_evt2) { cudaEventDestroy(m_evt2); m_evt2 = nullptr; }
     if (m_evt3) { cudaEventDestroy(m_evt3); m_evt3 = nullptr; }
+    if (m_evt4) { cudaEventDestroy(m_evt4); m_evt4 = nullptr; }
     m_initialized  = false;
     m_historyValid = false;
 }
@@ -90,6 +92,7 @@ bool OpticalFlowEngine::EnsureBuffers(uint32_t w, uint32_t h, cudaStream_t strea
         !NB_CHECK_CUDA(cudaMalloc(&m_dFlowCoarse, qtrPx * sizeof(float2))) ||
         !NB_CHECK_CUDA(cudaMalloc(&m_dFlowFineRaw, halfPx * sizeof(float2))) ||
         !NB_CHECK_CUDA(cudaMalloc(&m_dFlowFineClean, halfPx * sizeof(float2))) ||
+        !NB_CHECK_CUDA(cudaMalloc(&m_dRawColor, fullPx * sizeof(float4))) ||
         !NB_CHECK_CUDA(cudaMalloc(&m_dPrevColor, fullPx * sizeof(float4))) ||
         !NB_CHECK_CUDA(cudaMalloc(&m_dCurrColor, fullPx * sizeof(float4))) ||
         !NB_CHECK_CUDA(cudaMalloc(&m_dCurrUpscaled, fullPx * sizeof(float4))) ||
@@ -130,6 +133,7 @@ void OpticalFlowEngine::ReleaseBuffers() {
     safeFree(m_dFlowCoarse);
     safeFree(m_dFlowFineRaw);
     safeFree(m_dFlowFineClean);
+    safeFree(m_dRawColor);
     safeFree(m_dPrevColor);
     safeFree(m_dCurrColor);
     safeFree(m_dCurrUpscaled);
@@ -151,7 +155,8 @@ bool OpticalFlowEngine::ProcessFrame(
     if (!m_initialized || params.colorArray == nullptr || params.width < 64 || params.height < 64) {
         return false;
     }
-    if (!params.enableUpscale && !params.enableFrameGen) {
+    const bool wantEnhancePass = params.enableEnhance || params.splitScreen || (params.debugView != 0u);
+    if (!params.enableUpscale && !params.enableFrameGen && !wantEnhancePass) {
         return false;
     }
 
@@ -177,29 +182,70 @@ bool OpticalFlowEngine::ProcessFrame(
 
     cudaEventRecord(m_evt0, params.stream);
 
-    bool ok = NB_CHECK_CUDA(LaunchReadColorAndLumaPyramid(
-        colorSurf, m_dCurrColor, m_dLumaCurrHalf, m_dLumaCurrQtr,
-        m_width, m_height, m_halfW, m_halfH, m_qtrW, m_qtrH,
-        static_cast<uint32_t>(params.colorFormat), params.stream
-    ));
+    bool ok = true;
+    if (wantEnhancePass) {
+        ok = NB_CHECK_CUDA(LaunchReadColorToBuffer(
+            colorSurf, m_dRawColor, m_width, m_height,
+            static_cast<uint32_t>(params.colorFormat), params.stream
+        ));
+    } else {
+        ok = NB_CHECK_CUDA(LaunchReadColorToBuffer(
+            colorSurf, m_dCurrColor, m_width, m_height,
+            static_cast<uint32_t>(params.colorFormat), params.stream
+        ));
+    }
 
     if (ok && depthTex != 0) {
         ok = NB_CHECK_CUDA(LaunchExtractHalfDepth(depthTex, m_dDepthCurrHalf, m_halfW, m_halfH, params.invertedZ, params.stream));
     }
 
-    if (ok && params.enableFrameGen && m_historyValid) {
-        ok = NB_CHECK_CUDA(LaunchHierarchicalOpticalFlow(
-            m_dLumaPrevQtr, m_dLumaCurrQtr,
-            m_dLumaPrevHalf, m_dLumaCurrHalf,
-            m_dFlowCoarse, m_dFlowFineRaw, m_dFlowFineClean,
-            m_qtrW, m_qtrH, m_halfW, m_halfH, params.stream
+    if (ok && wantEnhancePass) {
+        ok = NB_CHECK_CUDA(LaunchVisualEnhance(
+            m_dRawColor,
+            (depthTex != 0) ? m_dDepthCurrHalf : nullptr,
+            m_dCurrColor,
+            m_width, m_height, m_halfW, m_halfH,
+            (depthTex != 0),
+            params.enableEnhance ? params.enhanceStrength : 0.0f,
+            params.toneMapper,
+            params.exposureEv,
+            params.contrast,
+            params.vibrance,
+            params.bloomStrength,
+            params.clarityStrength,
+            params.ssaoStrength,
+            params.splitScreen,
+            params.splitPosition,
+            params.debugView,
+            params.stream
         ));
     }
 
     cudaEventRecord(m_evt1, params.stream);
 
-    if (ok && params.enableUpscale) {
-        ok = NB_CHECK_CUDA(LaunchRcasSharpen(m_dCurrColor, m_dCurrUpscaled, m_width, m_height, params.rcasSharpness, params.stream));
+    const bool runFrameGen = params.enableFrameGen && !params.splitScreen && (params.debugView == 0u);
+    if (ok && runFrameGen) {
+        ok = NB_CHECK_CUDA(LaunchBuildLumaPyramid(
+            m_dCurrColor, m_dLumaCurrHalf, m_dLumaCurrQtr,
+            m_width, m_height, m_halfW, m_halfH, m_qtrW, m_qtrH, params.stream
+        ));
+        if (ok && m_historyValid) {
+            ok = NB_CHECK_CUDA(LaunchHierarchicalOpticalFlow(
+                m_dLumaPrevQtr, m_dLumaCurrQtr,
+                m_dLumaPrevHalf, m_dLumaCurrHalf,
+                m_dFlowCoarse, m_dFlowFineRaw, m_dFlowFineClean,
+                m_qtrW, m_qtrH, m_halfW, m_halfH, params.stream
+            ));
+        }
+    }
+
+    cudaEventRecord(m_evt2, params.stream);
+
+    if (ok && params.enableUpscale && params.debugView == 0u) {
+        ok = NB_CHECK_CUDA(LaunchRcasSharpen(
+            m_dCurrColor, m_dCurrUpscaled, m_width, m_height,
+            params.rcasSharpness, params.splitScreen, params.splitPosition, params.stream
+        ));
     } else if (ok) {
         ok = NB_CHECK_CUDA(cudaMemcpyAsync(
             m_dCurrUpscaled, m_dCurrColor,
@@ -208,9 +254,9 @@ bool OpticalFlowEngine::ProcessFrame(
         ));
     }
 
-    cudaEventRecord(m_evt2, params.stream);
+    cudaEventRecord(m_evt3, params.stream);
 
-    if (ok && params.enableFrameGen && m_historyValid) {
+    if (ok && runFrameGen && m_historyValid) {
         ok = NB_CHECK_CUDA(LaunchBidirectionalInterpolate(
             m_dPrevColor, m_dCurrColor, m_dFlowFineClean,
             m_dDepthPrevHalf, m_dDepthCurrHalf,
@@ -221,13 +267,14 @@ bool OpticalFlowEngine::ProcessFrame(
         outHasIntermediate = ok;
     }
 
-    cudaEventRecord(m_evt3, params.stream);
+    cudaEventRecord(m_evt4, params.stream);
 
-    if (cudaEventQuery(m_evt3) == cudaSuccess) {
-        cudaEventElapsedTime(&outTimings.flowMs, m_evt0, m_evt1);
-        cudaEventElapsedTime(&outTimings.upscaleMs, m_evt1, m_evt2);
-        cudaEventElapsedTime(&outTimings.interpMs, m_evt2, m_evt3);
-        cudaEventElapsedTime(&outTimings.totalMs, m_evt0, m_evt3);
+    if (cudaEventQuery(m_evt4) == cudaSuccess) {
+        cudaEventElapsedTime(&outTimings.enhanceMs, m_evt0, m_evt1);
+        cudaEventElapsedTime(&outTimings.flowMs,    m_evt1, m_evt2);
+        cudaEventElapsedTime(&outTimings.upscaleMs, m_evt2, m_evt3);
+        cudaEventElapsedTime(&outTimings.interpMs,  m_evt3, m_evt4);
+        cudaEventElapsedTime(&outTimings.totalMs,   m_evt0, m_evt4);
     }
 
     if (depthTex) cudaDestroyTextureObject(depthTex);

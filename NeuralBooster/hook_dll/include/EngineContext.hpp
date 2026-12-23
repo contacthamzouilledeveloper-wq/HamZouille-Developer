@@ -94,6 +94,7 @@ private:
     float                    m_fpsEffective = 0.0f;
     float                    m_lastM3Ms     = 0.0f;
     float                    m_lastM4Ms     = 0.0f;
+    float                    m_lastEnhanceMs = 0.0f;
     std::chrono::steady_clock::time_point m_lastPresentTime{};
 };
 
