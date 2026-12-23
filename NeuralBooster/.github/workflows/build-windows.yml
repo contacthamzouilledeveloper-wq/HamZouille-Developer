@@ -84,6 +84,11 @@ jobs:
 
           Copy-Item "$binDir/NeuralBoosterLauncher.exe" "$distDir/" -Force
           Copy-Item "$binDir/NeuralBoosterHook.dll" "$distDir/" -Force
+          $cudaPath = "${{ steps.cuda.outputs.CUDA_PATH }}"
+          if (-not $cudaPath) { $cudaPath = $env:CUDA_PATH }
+          if ($cudaPath -and (Test-Path "$cudaPath/bin")) {
+            Copy-Item "$cudaPath/bin/cudart64_*.dll" "$distDir/" -Force
+          }
           if (Test-Path "$binDir/NeuralNtcTool.exe") {
             Copy-Item "$binDir/NeuralNtcTool.exe" "$distDir/" -Force
           }

@@ -25,6 +25,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+set(CMAKE_CUDA_RUNTIME_LIBRARY "Shared")
 
 option(NEURAL_ENABLE_MODULE2_NTC       "Activer le Module 2 (Neural Texture Compression)" ON)
 option(NEURAL_ENABLE_MODULE3_TENSORRT  "Activer le Module 3 (TensorRT Photorealistic Engine)" ON)
@@ -118,7 +119,10 @@ if(NEURAL_ENABLE_MODULE2_NTC)
     )
     target_include_directories(neural_ntc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module2_ntc/include")
     target_link_libraries(neural_ntc PUBLIC neural_common CUDA::cudart)
-    set_target_properties(neural_ntc PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+    set_target_properties(neural_ntc PROPERTIES
+        CUDA_SEPARABLE_COMPILATION OFF
+        CUDA_RUNTIME_LIBRARY Shared
+    )
     set_neural_warnings(neural_ntc)
 
     add_executable(NeuralNtcTool module2_ntc/src/ntc_cli.cpp)
@@ -142,7 +146,10 @@ if(NEURAL_ENABLE_MODULE3_TENSORRT)
         target_link_libraries(neural_rt PUBLIC "${TENSORRT_NVINFER_LIB}" "${TENSORRT_ONNXPARSER_LIB}")
         target_compile_definitions(neural_rt PUBLIC NEURAL_WITH_TENSORRT=1)
     endif()
-    set_target_properties(neural_rt PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+    set_target_properties(neural_rt PROPERTIES
+        CUDA_SEPARABLE_COMPILATION OFF
+        CUDA_RUNTIME_LIBRARY Shared
+    )
     set_neural_warnings(neural_rt)
 
     add_executable(NeuralTrtBuilder module3_neural_rt/src/trt_build_cli.cpp)
@@ -160,7 +167,10 @@ if(NEURAL_ENABLE_MODULE4_OPTFLOW)
     )
     target_include_directories(neural_fg PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module4_upscale_fg/include")
     target_link_libraries(neural_fg PUBLIC neural_common CUDA::cudart)
-    set_target_properties(neural_fg PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+    set_target_properties(neural_fg PROPERTIES
+        CUDA_SEPARABLE_COMPILATION OFF
+        CUDA_RUNTIME_LIBRARY Shared
+    )
     set_neural_warnings(neural_fg)
 endif()
 
@@ -253,4 +263,5 @@ if(NEURAL_ENABLE_MODULE5_IMGUI)
     target_link_libraries(NeuralBoosterHook PRIVATE neural_imgui)
     target_compile_definitions(NeuralBoosterHook PRIVATE NEURAL_WITH_MODULE5_IMGUI=1)
 endif()
+set_target_properties(NeuralBoosterHook PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 set_neural_warnings(NeuralBoosterHook)
