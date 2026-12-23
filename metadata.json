@@ -1,0 +1,6 @@
+{
+  "name": "NeuralBooster — Portail de téléchargement & Build Cloud",
+  "description": "Téléchargement direct de l'archive complète NeuralBooster (C++20, CUDA, HLSL, Python, CMake) et workflow GitHub Actions pour compiler l'exécutable Windows x64 sans Visual Studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

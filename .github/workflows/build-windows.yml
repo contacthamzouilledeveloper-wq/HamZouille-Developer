@@ -1,0 +1,108 @@
+name: Build NeuralBooster (Windows x64)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      cuda_version:
+        description: 'Version CUDA Toolkit'
+        required: false
+        default: '12.6.3'
+      build_config:
+        description: 'Configuration CMake (Release ou Debug)'
+        required: false
+        default: 'Release'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    name: Compiler .exe et .dll (Windows 2022 + CUDA)
+    runs-on: windows-2022
+
+    steps:
+      - name: Recuperer le depot
+        uses: actions/checkout@v4
+
+      - name: Detecter le dossier CMake (racine ou NeuralBooster/)
+        id: paths
+        shell: pwsh
+        run: |
+          if (Test-Path "NeuralBooster/CMakeLists.txt") {
+            echo "src_dir=NeuralBooster" >> $env:GITHUB_OUTPUT
+          } elseif (Test-Path "CMakeLists.txt") {
+            echo "src_dir=." >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Error "CMakeLists.txt introuvable."
+            exit 1
+          }
+
+      - name: Installer NVIDIA CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.14
+        with:
+          cuda: ${{ inputs.cuda_version || '12.6.3' }}
+          method: 'network'
+
+      - name: Configurer CMake (MSVC 2022 x64)
+        shell: pwsh
+        run: |
+          $cfg = "${{ inputs.build_config || 'Release' }}"
+          $src = "${{ steps.paths.outputs.src_dir }}"
+          cmake -S "$src" -B "build-win64" `
+            -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_CUDA_ARCHITECTURES="75;86;89" `
+            -DNEURAL_ENABLE_MODULE2_NTC=ON `
+            -DNEURAL_ENABLE_MODULE3_TENSORRT=ON `
+            -DNEURAL_ENABLE_MODULE4_OPTFLOW=ON `
+            -DNEURAL_ENABLE_MODULE5_IMGUI=ON
+
+      - name: Compiler les Modules 1 a 5
+        shell: pwsh
+        run: |
+          $cfg = "${{ inputs.build_config || 'Release' }}"
+          cmake --build "build-win64" --config $cfg --parallel
+
+      - name: Preparer le pack pret a lancer
+        shell: pwsh
+        run: |
+          $cfg = "${{ inputs.build_config || 'Release' }}"
+          $src = "${{ steps.paths.outputs.src_dir }}"
+          $binDir = "build-win64/bin/$cfg"
+          $distDir = "dist/NeuralBooster-Windows-x64"
+
+          New-Item -ItemType Directory -Force -Path "$distDir/profiles", "$distDir/models", "$distDir/textures_ntc", "$distDir/logs" | Out-Null
+
+          Copy-Item "$binDir/NeuralBoosterLauncher.exe" "$distDir/" -Force
+          Copy-Item "$binDir/NeuralBoosterHook.dll" "$distDir/" -Force
+          if (Test-Path "$binDir/NeuralNtcTool.exe") {
+            Copy-Item "$binDir/NeuralNtcTool.exe" "$distDir/" -Force
+          }
+          if (Test-Path "$binDir/NeuralTrtBuilder.exe") {
+            Copy-Item "$binDir/NeuralTrtBuilder.exe" "$distDir/" -Force
+          }
+          if (Test-Path "$src/profiles/default.ini") {
+            Copy-Item "$src/profiles/default.ini" "$distDir/profiles/" -Force
+          }
+          if (Test-Path "$src/README_WINDOWS.md") {
+            Copy-Item "$src/README_WINDOWS.md" "$distDir/LISEZMOI.md" -Force
+          }
+
+          Compress-Archive -Path "$distDir/*" -DestinationPath "dist/NeuralBooster-Windows-x64.zip" -Force
+
+      - name: Publier l'archive prete a lancer (Artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeuralBooster-Windows-x64
+          path: dist/NeuralBooster-Windows-x64.zip
+          retention-days: 30
+
+      - name: Creer une Release GitHub sur tag v*
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/NeuralBooster-Windows-x64.zip
